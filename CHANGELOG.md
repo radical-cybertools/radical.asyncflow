@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 
+## [0.8.0] 2026-11-30
+
 ### Fixed
 
 - **The body of a cancelled block stops when a member cannot be cancelled** — a backend
@@ -38,6 +40,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   backends `submit` always suspends, so any run routing tasks with `backend=` could
   hit this. The future is still cancelled at once, and its backend is now told when
   `submit` returns, unless it has reported the task finished by then.
+- **A cancelled executable task stops its process** — cancelling an executable task on
+  `LocalExecutionBackend` reported `CANCELLED` while its command ran on to the end,
+  with whatever it was using. The backend now sends SIGTERM to the command and the
+  processes it started, and SIGKILL to what is left after `term_grace` seconds (5 by
+  default), and reports `CANCELED` once they have stopped, so a future can take up to
+  that long to end. Each command runs in its own session, because killing a shell alone
+  leaves its children running: a signal sent to the process group of the workflow, such
+  as Ctrl-C in a terminal, no longer reaches commands directly. `shutdown()` and
+  `asyncio.run()` stop them instead. `shutdown()` now waits for the commands, and a
+  repeated `cancel_task()` no longer reports the task twice.
 - **Dragon examples run on current RHAPSODY** — `examples/06-dragon_execution_backend.py`
   imported `DragonExecutionBackendV3`, which RHAPSODY removed in 0.5.0, so it failed at
   import; it now uses `DragonExecutionBackend`. Its function tasks with a process template
@@ -63,7 +75,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `call_soon_threadsafe`. The loop also prepares ready components for 20 ms at most,
   also when they fail or are cancelled because of a dependency, before it submits them
   and lets other coroutines run, instead of handling a whole generation in one go.
-
 - **`shutdown()` runs once, and every call joins it** — the engine's shutdown is now
   one stored task. A second `shutdown()` call during a shutdown waits for it and
   returns when it has finished, instead of running the whole sequence again (which
@@ -96,7 +107,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `examples/07-dragon_executable_dependencies.py`, which runs the same executable-task
   DAG on `DragonExecutionBackend`, and the HPC examples in the docs now use
   `DragonExecutionBackend`. The backend data-linking hooks are unchanged.
-
 - **radical.utils leftovers** — the `WorkflowEngine` docstring no longer lists the
   nonexistent `log` (`ru.Logger`) and `prof` (`ru.Profiler`) attributes, and
   `docs/best_practice.md` replaces the unused `RADICAL_LOG_LVL` variable with
@@ -114,16 +124,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **A cancelled executable task stops its process** — cancelling an executable task on
-  `LocalExecutionBackend` reported `CANCELLED` while its command ran on to the end,
-  with whatever it was using. The backend now sends SIGTERM to the command and the
-  processes it started, and SIGKILL to what is left after `term_grace` seconds (5 by
-  default), and reports `CANCELED` once they have stopped, so a future can take up to
-  that long to end. Each command runs in its own session, because killing a shell alone
-  leaves its children running: a signal sent to the process group of the workflow, such
-  as Ctrl-C in a terminal, no longer reaches commands directly. `shutdown()` and
-  `asyncio.run()` stop them instead. `shutdown()` now waits for the commands, and a
-  repeated `cancel_task()` no longer reports the task twice.
 - **Cancelling a running task cancels it on its own backend** (#118) — with several
   backends, `cancel()` on a running task sent the cancel to the default backend, so a
   task routed elsewhere with `backend=` kept running and its future resolved only when
