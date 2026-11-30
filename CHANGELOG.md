@@ -16,6 +16,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   could then reach the backend and never be cancelled, so real work ran for a block
   reported `CANCELLED`. The block now checks its future before it calls the body.
   What depends on the block is released as before.
+- **Cancelling a task while it is being submitted reaches its backend** — a task
+  enters `running` only when `submit` returns, so a `cancel()` before that cancelled
+  the future alone: `cancel_task` was never called and the task ran on. With several
+  backends `submit` always suspends, so any run routing tasks with `backend=` could
+  hit this. The future is still cancelled at once, and its backend is now told when
+  `submit` returns, unless it has reported the task finished by then.
 
 ### Changed
 
