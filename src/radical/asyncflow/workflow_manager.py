@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from functools import wraps
 from itertools import count
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Optional, Union
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Optional, Union
 
 import typeguard
 
@@ -27,6 +27,9 @@ from .errors import DependencyFailureError
 from .utils import get_next_uid
 from .utils import get_event_loop_or_raise
 
+if TYPE_CHECKING:
+    from rhapsody.telemetry.manager import TelemetryManager
+
 TASK = "task"
 BLOCK = "block"
 FUNCTION = "function"
@@ -34,6 +37,42 @@ EXECUTABLE = "executable"
 PROMPT = "prompt"
 
 logger = logging.getLogger(__name__)
+
+# Seconds the run loop prepares ready components before it submits them and lets other
+# coroutines run: a generation of thousands was prepared in one go.
+_PREPARE_SLICE = 0.02
+# The run loop's check of every running component's future, for an end that came through
+# none of the engine's own paths (see _record_finished): at least _SWEEP_INTERVAL seconds
+# apart, and _SWEEP_SPACING times as long as the last check took, so it costs about 1% of
+# the loop at most (160,000 running took about 100 ms a check)
+_SWEEP_INTERVAL = 1.0
+_SWEEP_SPACING = 100
+
+
+def _log_shutdown_failure(task: asyncio.Task) -> None:
+    """Log a failed or cancelled shutdown, even if nobody is waiting for it.
+
+    A shutdown started by a signal or an engine error has no caller to receive its
+    outcome, so this log line can be the only trace of backends left running.
+    """
+    if task.cancelled():
+        logger.error(
+            "Engine shutdown was cancelled; backends may still be running. "
+            "Call shutdown() again to retry."
+        )
+    elif task.exception() is not None:
+        logger.error(
+            "Engine shutdown failed; backends may still be running. "
+            "Call shutdown() again to retry.",
+            exc_info=task.exception(),
+        )
+
+
+# The msg of the Task.cancel() that stops the body of a cancelled block. cancel()
+# compares it by identity on purpose: a caller's own msg with the same text is an
+# ordinary cancel. A body that passes this one on, as in other.cancel(*exc.args),
+# gets False from a running task instead of True; the cancel is still sent.
+_BLOCK_CANCELLED = "block cancelled"
 
 
 class _ComponentFuture(asyncio.Future):
@@ -49,19 +88,35 @@ class _ComponentFuture(asyncio.Future):
     # Set while a backend cancel is in flight or has been accepted; see cancel()
     _cancel_sent = False
 
-    def cancel(self, *args, **kwargs):
+    def cancel(self, msg=None):
         """Cancels the component, on the execution backend if it runs there.
 
         A task running on the backend is cancelled there, and the backend reports
         the cancellation through `task_callbacks`. Any other component is cancelled
-        here. One that has not registered also has its registration cancelled, so
+        here. One being submitted is also cancelled on its backend, once `submit`
+        returns. One that has not registered also has its registration cancelled, so
         it never registers and an executable or prompt task's body stops.
+
+        Returns True if the component was cancelled or the backend was asked to. As
+        with `Task.cancel()`, that is a request: the backend may refuse it, and a
+        task awaiting this future then resumes when it ends. A cancelled block's body
+        does not.
         """
+        if msg is _BLOCK_CANCELLED:
+            # From the task of a cancelled block, directly or through what its body
+            # awaits. That body must stop whatever the backend answers, and True
+            # would leave it to this future to end cancelled. So this answers only
+            # for what has happened: on False, Task.cancel() cancels the task itself,
+            # and it raises CancelledError here when this future ends, however it
+            # ends.
+            self.cancel()
+            return self.cancelled()
+
         engine = self._engine
         if not self.done() and hasattr(self, TASK) and self.uid in engine.running:
             # NOTE: Returning True means cancellation was requested/scheduled,
             # but not guaranteed.
-            # This follows asyncio.Future.cancel() behavior, which is best-effort.
+            # This follows asyncio.Task.cancel() behavior, which is best-effort.
             # Actual cancellation is handled asynchronously by the backend and
             # delivered to the WorkflowEngine via callbacks only.
             # Sent once: a block cancel cascades to its members, and a running
@@ -75,29 +130,39 @@ class _ComponentFuture(asyncio.Future):
                 f"Cancellation requested for {self.uid} "
                 "('running') from the execution backend"
             )
-            # the backend the task was submitted to (see submit)
-            backend = engine._backends[
-                self.task.get("target_backend") or engine._default_backend_name
-            ]
-            self._cancel_sent = True
-            send = self._send_cancel(backend)
-            try:
-                asyncio.create_task(send)  # non-blocking
-            except RuntimeError:  # no running loop: nothing was sent
-                send.close()
-                self._cancel_sent = False
-                raise
+            self._cancel_on_backend()
             return True
 
         logger.info(f"Cancellation requested for {self.uid} (pending) locally")
-        if not self._cancel_locally(*args, **kwargs):
+        if not self._cancel_locally(msg):
             return False
         registration = getattr(self, "_registration", None)
         if registration is not None:
             registration.cancel()
             # A registration cancelled before it started never runs its finally.
             engine._pending_registrations.discard(self)
+        if hasattr(self, TASK) and self.uid in engine.resolved:
+            # Resolved but not running: submit is in flight. A backend that holds
+            # the task must hear of this or the task runs on, but one that does not
+            # hold it yet may raise, as Dragon does. run() sends it when submit
+            # returns.
+            engine._pending_cancels.add(self)
         return True
+
+    def _cancel_on_backend(self) -> None:
+        """Sends the cancel to the backend the task was submitted to (see submit)."""
+        engine = self._engine
+        backend = engine._backends[
+            self.task.get("target_backend") or engine._default_backend_name
+        ]
+        self._cancel_sent = True
+        send = self._send_cancel(backend)
+        try:
+            asyncio.create_task(send)  # non-blocking
+        except RuntimeError:  # no running loop: nothing was sent
+            send.close()
+            self._cancel_sent = False
+            raise
 
     async def _send_cancel(self, backend) -> None:
         """Sends the cancel; forgets one that failed, so a later cancel() retries it.
@@ -110,7 +175,22 @@ class _ComponentFuture(asyncio.Future):
         try:
             accepted = await backend.cancel_task(self.uid)
         except Exception as e:
-            logger.warning("Cancelling %s on its backend failed: %r", self.uid, e)
+            # Too late if the task has ended: a backend may then have forgotten it
+            # and raise, as RHAPSODY's Dragon backend does. A future cancelled
+            # during submit is done while its task may still run.
+            ended = self.done() and not self.cancelled()
+            level = logging.DEBUG if ended else logging.WARNING
+            logger.log(level, "Cancelling %s on its backend failed: %r", self.uid, e)
+        else:
+            if accepted is False and self.cancelled():
+                # Cancelled during submit: the future says CANCELLED, so say it here
+                logger.info(
+                    "Backend refused to cancel %s, which was cancelled during submit:"
+                    " it may still run",
+                    self.uid,
+                )
+            elif accepted is False and not self.done():  # refused, not too late
+                logger.warning("Backend refused to cancel %s", self.uid)
         finally:
             if accepted is False:
                 self._cancel_sent = False
@@ -136,8 +216,6 @@ class WorkflowEngine:
         loop (asyncio.AbstractEventLoop): The asyncio event loop (current running loop).
         backend: The execution backend used for task execution.
         dry_run (bool): Indicates whether the engine is in dry-run mode.
-        log (ru.Logger): Logger instance for logging workflow events.
-        prof (ru.Profiler): Profiler instance for profiling workflow execution.
     """
 
     @typeguard.typechecked
@@ -198,6 +276,10 @@ class WorkflowEngine:
 
         # Optimization: Track component state changes
         self._ready_queue = deque()
+        # Components whose futures are done, in the order they finished, for the run
+        # loop's next pass (see _record_finished), and when it last checked them all
+        self._finished: deque[str] = deque()
+        self._next_sweep = 0.0
         self._dependents_map = defaultdict(set)
         self._dependency_count = {}
         self._component_change_event = asyncio.Event()
@@ -209,6 +291,9 @@ class WorkflowEngine:
         # Futures of components whose registration task has not finished, which
         # self.components does not hold yet; shutdown cancels them
         self._pending_registrations: set[asyncio.Future] = set()
+        # Futures of tasks cancelled while submit was in flight, whose backends are
+        # told when it returns
+        self._pending_cancels: set[_ComponentFuture] = set()
 
         self.task_states_map = self.backend.get_task_states_map()
 
@@ -225,6 +310,9 @@ class WorkflowEngine:
         # Initialize async task references (will be set in _start_async_components)
         self._run_task = None
         self._shutdown_event = asyncio.Event()  # Added shutdown signal
+        # The one shutdown every shutdown() call joins, and its first call's argument
+        self._shutdown_task: asyncio.Task | None = None
+        self._shutdown_skips_backends = False
 
         # Telemetry (opt-in via start_telemetry(), None = disabled, zero cost)
         self._telemetry = None
@@ -239,6 +327,23 @@ class WorkflowEngine:
     def backend(self):
         """Return the default execution backend."""
         return self._backends[self._default_backend_name]
+
+    @property
+    def is_shutting_down(self) -> bool:
+        """True once shutdown() has been called (by the caller, a signal or an engine
+        error).
+
+        It stays True after the shutdown has finished: an engine is never restarted.
+        """
+        return self._shutdown_task is not None or self._shutdown_event.is_set()
+
+    @property
+    def telemetry(self) -> TelemetryManager | None:
+        """The TelemetryManager from the latest start_telemetry() call, or None.
+
+        This is the manager the engine emits its events into.
+        """
+        return self._telemetry
 
     def _attach_backend(self, backend) -> None:
         """Attach a backend to this engine, setting its work directory.
@@ -456,19 +561,25 @@ class WorkflowEngine:
     ):
         """Handle received signals by initiating a graceful shutdown.
 
+        This starts the shutdown, or finds the one already running, and returns at
+        once: nobody awaits a signal's task, and the run loop's error path calls this
+        from the run task, which the shutdown itself waits for. A failure is logged by
+        the shutdown task.
+
         Args:
             sig: The signal received (e.g., SIGHUP, SIGTERM, SIGINT)
         """
-        if self._shutdown_event.is_set():
-            logger.info(f"Shutdown process already started")
-            return
+        if self.is_shutting_down:
+            logger.info(
+                f"Received {source} signal ({sig.name}); shutdown already started"
+            )
+        else:
+            logger.info(
+                f"Received {source} shutdown signal ({sig.name}), "
+                "initiating graceful shutdown"
+            )
 
-        logger.info(
-            f"Received {source} shutdown signal ({sig.name}), "
-            "initiating graceful shutdown"
-        )
-
-        await self.shutdown()
+        self._request_shutdown()
 
     @classmethod
     async def create(
@@ -1324,8 +1435,10 @@ class WorkflowEngine:
         self._dependency_count.clear()
         self._block_members.clear()
         self._block_asyncio_tasks.clear()
+        self._pending_cancels.clear()
         self.resolved.clear()
         self.running.clear()
+        self._finished.clear()
         self._task_submit_times.clear()
         self._task_start_times.clear()
 
@@ -1446,8 +1559,17 @@ class WorkflowEngine:
             try:
                 to_submit = []
 
-                # Process ready components
+                # Process ready components, for _PREPARE_SLICE at most: the rest goes
+                # in the next pass, after this slice is submitted. Every component
+                # counts, also one that fails or is cancelled here (a cascade)
+                slice_end = time.monotonic() + _PREPARE_SLICE
+                prepared = 0
+                sliced = False
                 while self._ready_queue and not self._shutdown_event.is_set():
+                    if prepared and time.monotonic() >= slice_end:
+                        sliced = True
+                        break
+                    prepared += 1
                     comp_uid = self._ready_queue.popleft()
 
                     # Skip if already processed
@@ -1604,6 +1726,9 @@ class WorkflowEngine:
                         continue
 
                     to_submit.append(comp_desc)
+                    # Now, not after submit: it tells cancel() that submit has this
+                    # task, which is not in running until submit returns.
+                    self.resolved.add(comp_uid)
                     res_deps = [dep["name"] for dep in dependencies]
                     msg = f"Ready to submit: {comp_desc['name']}"
                     msg += f" with resolved dependencies: {res_deps}"
@@ -1626,22 +1751,27 @@ class WorkflowEngine:
                     for comp_desc in to_submit:
                         comp_uid = comp_desc["uid"]
                         self.running.add(comp_uid)
-                        self.resolved.add(comp_uid)
+                        self._watch_running(comp_uid)
+                    # Every backend knows these tasks now
+                    while self._pending_cancels:
+                        self._pending_cancels.pop()._cancel_on_backend()
 
-                # Check for completed components and update dependency tracking
+                # The running components that finished since the last pass, in the
+                # order they finished: not a check of every running one, except once
+                # in a while (_sweep_running)
+                if time.monotonic() >= self._next_sweep:
+                    self._sweep_running()
                 completed_components = []
-                for comp_uid in list(self.running):
-                    if self.components[comp_uid]["future"].done():
-                        completed_components.append(comp_uid)
+                finished = self._finished
+                while finished:
+                    comp_uid = finished.popleft()
+                    if comp_uid in self.running:
                         self.running.discard(comp_uid)
+                        completed_components.append(comp_uid)
 
                 # Notify dependents of completed components
                 for comp_uid in completed_components:
                     self._notify_dependents(comp_uid)
-
-                # Signal changes
-                if completed_components:
-                    self._component_change_event.set()
 
                 # If nothing is ready/running, wait for changes or shutdown
                 if not self._ready_queue and not to_submit and not completed_components:
@@ -1672,7 +1802,11 @@ class WorkflowEngine:
                             if not task.done():
                                 task.cancel()
                         raise
+                elif sliced:
+                    # The slice ended with more to prepare: let the others run first
+                    await asyncio.sleep(0)
                 else:
+                    # As before: completions in the meantime join the next batch
                     await asyncio.sleep(0.01)
 
             except asyncio.CancelledError:
@@ -1682,6 +1816,68 @@ class WorkflowEngine:
                 logger.exception(f"Error in run loop: {e}")
                 await self._handle_shutdown_signal(signal.SIGUSR1, source="internal")
                 break
+
+    def _record_finished(self, uid: str) -> None:
+        """A component's future is done: the run loop handles its end at its next pass.
+
+        Called where the engine ends a component (its success, failure and cancellation
+        handlers, a block's done callback), in the order components end, and also when
+        a handler finds the future already done, set outside the engine. It wakes an
+        idle loop: the loop no longer checks every running component to find them. A
+        component that is not running is dropped at the pass.
+
+        A backend may report from its own thread: the loop is then woken through
+        `call_soon_threadsafe`, since `asyncio.Event.set()` is not thread-safe (in
+        asyncio's debug mode it raised halfway and lost the wake-up). The handlers
+        themselves still expect the loop's thread, as before.
+        """
+        self._finished.append(uid)
+        try:
+            on_loop = asyncio.get_running_loop() is self.loop
+        except RuntimeError:  # no event loop runs in this thread
+            on_loop = False
+        if on_loop:
+            self._component_change_event.set()
+            return
+        try:
+            self.loop.call_soon_threadsafe(self._component_change_event.set)
+        except RuntimeError:  # the loop is closed: nothing to wake
+            pass
+
+    def _watch_running(self, uid: str) -> None:
+        """Make sure the end of a component just submitted reaches the run loop.
+
+        A component can end before it is in `running`: during its batch's submit, a
+        cancel ends it here, not on the backend. A service's future is set by its backend
+        when the service is ready, not by the engine. A method of its own, so that the
+        run loop keeps no reference to the component's record while it waits.
+        """
+        comp = self.components.get(uid)
+        if comp is None:
+            return
+        fut = comp["future"]
+        if fut.done():
+            self._record_finished(uid)
+        elif comp["description"].get("is_service"):
+            fut.add_done_callback(lambda _, uid=uid: self._record_finished(uid))
+
+    def _sweep_running(self) -> None:
+        """Check every running component's future, now and then.
+
+        A safety net for a future set outside the engine's own paths, such as by a
+        backend that sets it itself: the loop then still sees the end, within a second
+        with a few thousand components running, within about ten with 160,000. The next
+        check waits at least _SWEEP_INTERVAL, and _SWEEP_SPACING times as long as this one
+        took, so the checks cost about 1% of the loop at most.
+        """
+        start = time.monotonic()
+        components = self.components
+        for uid in self.running:
+            comp = components.get(uid)
+            if comp is not None and comp["future"].done():
+                self._finished.append(uid)
+        end = time.monotonic()
+        self._next_sweep = end + max(_SWEEP_INTERVAL, _SWEEP_SPACING * (end - start))
 
     async def submit(self, objects: list) -> None:
         """Manages asynchronous submission of tasks/blocks to the execution backend.
@@ -1802,9 +1998,10 @@ class WorkflowEngine:
             # Wire cancellation: if block_fut is cancelled externally after submission,
             # propagate to the asyncio.Task.
             def _on_block_fut_done(f, task=t, b_uid=block_uid):
+                self._record_finished(b_uid)  # however the block ended
                 members = self._block_members.pop(b_uid, None)
                 if f.cancelled():
-                    task.cancel()
+                    task.cancel(_BLOCK_CANCELLED)
                     f.state = "CANCELLED"
                     if members:
                         for member_uid in members:
@@ -1821,7 +2018,8 @@ class WorkflowEngine:
 
         Calls the given function with provided args, awaiting it if it's a coroutine,
         or running it in the executor otherwise. On completion, updates the `block_fut`
-        with the result or exception.
+        with the result or exception. Does not call the function if `block_fut` is
+        already done.
 
         Args:
             block_fut (asyncio.Future): Future to store the result or exception.
@@ -1832,6 +2030,12 @@ class WorkflowEngine:
         Returns:
             None
         """
+
+        # Done before this first step: cancelled while submit was suspended on the
+        # tasks of the batch, or after create_task. The done callback that cancels
+        # this task runs too late to stop the body from starting.
+        if block_fut.done():
+            return
 
         block_uid = block_fut.block["uid"]
         token = self._workflow_id_ctx.set(block_uid)
@@ -1885,11 +2089,14 @@ class WorkflowEngine:
             else:
                 component_fut.set_result(component["stdout"])
             component_fut.state = "DONE"
+            self._record_finished(component["uid"])
         else:
             logger.warning(
                 "Attempted to handle an already finished component "
                 f'"{component["uid"]}"'
             )
+            # Set outside the engine: the run loop has not seen this end yet
+            self._record_finished(component["uid"])
 
     def handle_component_failure(
         self,
@@ -1918,6 +2125,8 @@ class WorkflowEngine:
             logger.warning(
                 f'Attempted to handle an already failed component "{component["uid"]}"'
             )
+            # Set outside the engine: the run loop has not seen this end yet
+            self._record_finished(component["uid"])
             return
 
         # Determine the appropriate exception to set
@@ -1946,13 +2155,17 @@ class WorkflowEngine:
 
         component_fut.set_exception(exception)
         component_fut.state = "FAILED"
+        self._record_finished(component["uid"])
 
     def handle_component_cancellation(
         self, component: dict, component_fut: asyncio.Future
     ):
         """Handle cancellation of a component (task or block)."""
         if component_fut.done():
-            return  # already resolved — idempotent, nothing to do
+            # Already resolved: nothing to do, but if it was set outside the engine,
+            # the run loop has not seen this end yet
+            self._record_finished(component["uid"])
+            return
 
         # cancel() would send a task running on the backend back to the backend,
         # which reports here. A future that the engine did not create has only
@@ -1960,6 +2173,8 @@ class WorkflowEngine:
         cancel = getattr(component_fut, "_cancel_locally", component_fut.cancel)
         result = cancel()
         component_fut.state = "CANCELLED"
+        if component_fut.done():
+            self._record_finished(component["uid"])
         return result
 
     @typeguard.typechecked
@@ -2035,6 +2250,10 @@ class WorkflowEngine:
             # mechanism that are provided during the callbacks only
             service_callback(task_fut, task_obj, state)
 
+        # A task the backend has finished has nothing left to cancel there
+        if self._pending_cancels and state != self.task_states_map.RUNNING:
+            self._pending_cancels.discard(task_fut)
+
         uid = task_dct["uid"]
 
         tel_attrs = {
@@ -2063,7 +2282,9 @@ class WorkflowEngine:
             # implicit: when a coroutine that awaits the future
             # is scheduled and started by the event loop, that's
             # when the "work" is running.
-            task_fut.state = "RUNNING"
+            # A task cancelled during submit keeps its CANCELLED state.
+            if not task_fut.done():
+                task_fut.state = "RUNNING"
             if self._telemetry is not None:
                 now = time.time()
                 self._task_start_times[uid] = now
@@ -2117,33 +2338,79 @@ class WorkflowEngine:
                 )
 
     async def shutdown(self, skip_execution_backend: bool = False) -> None:
-        """Internal implementation of asynchronous shutdown for the workflow manager.
+        """Shut the engine down, or wait for the shutdown already running.
 
-        This method performs the following steps:
-            1. Sets the shutdown event to signal components to exit
-            2. Cancels background tasks responsible for running and
-            submitting workflows.
-            3. Waits for the cancellation and completion of these tasks,
-            with a timeout of 5 seconds.
-            4. Cancel workflow tasks, including those that have not
-            registered yet.
-            5. Logs a warning if the tasks do not complete within the timeout
-            period.
-            6. Shuts down the backend using an executor to avoid blocking the
-            event loop.
+        The engine shuts down once. The first call starts the shutdown; every later
+        call waits for that same shutdown and returns when it has finished, also when
+        a signal or an engine error started it (those start it without waiting). A
+        call after it has finished returns at once.
+
+        Every task and block that has not finished when the shutdown starts is
+        cancelled right away, inside the call, so none can still complete in between.
+
+        The first call's ``skip_execution_backend`` decides. A later call with a
+        different value is logged and ignored: backends kept by
+        ``skip_execution_backend=True`` stay running, and are shut down with their own
+        ``shutdown()``.
+
+        Cancelling a caller stops only that caller's wait (it gets
+        ``asyncio.CancelledError``); the shutdown itself continues. If the shutdown
+        fails or is cancelled, every caller waiting for it gets that outcome, it is
+        logged at ERROR, and the next call starts it again. If other code cancels the
+        shutdown itself, the waiters get ``asyncio.CancelledError`` although they were
+        not cancelled (``asyncio.current_task().cancelling() == 0``).
 
         Args:
             skip_execution_backend (bool): If True, skips the shutdown of the
-                execution backend.
-
-        Returns:
-            None
+                execution backends (first call only).
 
         Raises:
-            asyncio.TimeoutError: If the background tasks do not complete
-                within the timeout period.
-            asyncio.CancelledError: If the shutdown is cancelled before
-                completion.
+            RuntimeError: If called from an event loop other than the engine's. From
+                another thread use
+                ``asyncio.run_coroutine_threadsafe(engine.shutdown(), engine.loop)``.
+        """
+        if asyncio.get_running_loop() is not self.loop:
+            raise RuntimeError(
+                "shutdown() must run on the engine's event loop; from another thread "
+                "use asyncio.run_coroutine_threadsafe(engine.shutdown(), engine.loop)"
+            )
+        await asyncio.shield(self._request_shutdown(skip_execution_backend))
+
+    def _request_shutdown(self, skip_execution_backend: bool = False) -> asyncio.Task:
+        """Start the shutdown once and return its task; never waits.
+
+        The first request cancels the components at once (_cancel_components()) and
+        starts _shutdown_backends() as the shutdown task. Later requests return that
+        task; a failed or cancelled one is started again. Used by shutdown(), the signal
+        handler and the run loop's error path.
+        """
+        task = self._shutdown_task
+        if task is None:
+            self._shutdown_skips_backends = skip_execution_backend
+        elif skip_execution_backend != self._shutdown_skips_backends:
+            logger.info(
+                "Shutdown already requested with skip_execution_backend=%s; "
+                "ignoring %s",
+                self._shutdown_skips_backends,
+                skip_execution_backend,
+            )
+        if task is None or (
+            task.done() and (task.cancelled() or task.exception() is not None)
+        ):
+            self._cancel_components()
+            task = asyncio.create_task(
+                self._shutdown_backends(self._shutdown_skips_backends),
+                name=f"{self.uid}.shutdown",
+            )
+            task.add_done_callback(_log_shutdown_failure)
+            self._shutdown_task = task
+        return task
+
+    def _cancel_components(self) -> None:
+        """Cancel every unfinished task, block and registration, and the run loop.
+
+        Runs in the caller of _request_shutdown(), before it yields to the loop, so no
+        component that is unfinished when shutdown() is called can still complete.
         """
         logger.info("Initiating shutdown")
         # Signal components to exit
@@ -2172,6 +2439,17 @@ class WorkflowEngine:
             logger.debug(f"Shutting down run component")
             self._run_task.cancel()
 
+    async def _shutdown_backends(self, skip_execution_backend: bool) -> None:
+        """The shutdown task: wait for the run loop to stop, then shut the backends down.
+
+        Started once by _request_shutdown(), after _cancel_components(). It waits up to
+        5 seconds for the cancelled run loop, then shuts down every backend unless
+        ``skip_execution_backend``.
+
+        Args:
+            skip_execution_backend (bool): If True, skips the shutdown of the
+                execution backend.
+        """
         # Wait for internal components shutdown to complete
         try:
             await asyncio.wait_for(self._run_task, timeout=5.0)

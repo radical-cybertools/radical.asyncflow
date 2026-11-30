@@ -122,6 +122,7 @@ except DependencyFailureError as e:
 - A dependency that **never registers** counts as failed: for example, its decorated function raised, or an executable or prompt task returned no command or prompt. The dependent fails with a `DependencyFailureError` whose `root_cause` is that exception.
 - If a dependency is **cancelled**, the dependent task is cancelled as well.
 - If a **block**'s body raises `asyncio.CancelledError` (for example by awaiting a task that was cancelled), the block itself is cancelled: its still-running member tasks are cancelled, and so are the components that depend on it.
+- A backend can **refuse** to cancel a running task. A cancelled block's body still stops: it gets `asyncio.CancelledError` at the task it is awaiting, once that task ends, also through `wait_for`, `gather` or another task it awaits. Code the body runs in a `TaskGroup` child, or on Python 3.11 in a coroutine passed to `wait_for`, is cancelled the plain asyncio way: it carries on once the task ends, and can start new tasks under the cancelled block. The task keeps running and its future reports how it really ended, which also applies to a member the body is not awaiting. A refusal is logged as a warning, and calling `cancel()` on the task again retries it. The engine does not retry on its own.
 
 ---
 
@@ -149,7 +150,7 @@ c = consume(p, InputFile("out.txt"))  # depends on `p` and reads its file
 
 Whether files actually need to be **moved** depends on the execution backend:
 
-- **Backends that link data** run tasks in separate sandboxes, so the file must be linked or staged into the consumer's sandbox. `RadicalExecutionBackend` (RADICAL-Pilot) does this.
+- **Backends that link data** run tasks in separate sandboxes, so the file must be linked or staged into the consumer's sandbox. Such a backend declares the data-linking capabilities described in [Execution Backends](exec_backends.md#data-linking-capabilities); no built-in or RHAPSODY backend currently does.
 - **Shared-filesystem backends** (`LocalExecutionBackend`, `NoopExecutionBackend`, and RHAPSODY's Concurrent, Dragon and Dask backends) run all tasks on one filesystem: a file written by one task is visible to the next at the same path.
 
 With `implicit_data=True` (the default of `WorkflowEngine.create`), AsyncFlow additionally asks backends that support it to link the data of dependencies that declare no output files. On backends that don't support implicit linking, this option has no effect.
