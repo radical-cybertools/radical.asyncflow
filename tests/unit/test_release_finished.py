@@ -8,6 +8,7 @@ about a released task.
 import asyncio
 import gc
 import logging
+import sys
 import weakref
 
 import pytest
@@ -91,6 +92,35 @@ async def test_a_task_cancelled_before_it_starts_is_released(cancel_all):
         assert backend.tasks == {}
         assert "future" not in task
     finally:
+        await backend.shutdown()
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="asyncio.eager_task_factory needs Python 3.12"
+)
+@pytest.mark.asyncio
+async def test_a_handler_finished_inside_create_task_is_not_kept():
+    """Under an eager task factory, a handler that ends before its first suspension
+    finishes inside create_task, before submit_tasks could record it.
+
+    A prompt task fails that way on LocalExecutionBackend. Recorded after its own
+    release, it would stay in backend.tasks and keep its handler on future.task.
+    """
+    loop = asyncio.get_running_loop()
+    previous_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    reports = []
+    backend = await LocalExecutionBackend()
+    backend.register_callback(lambda task, state: reports.append(state))
+    tasks = [{"uid": f"task.{i:06d}", "prompt": "hi"} for i in range(50)]
+    try:
+        handlers = await backend.submit_tasks(tasks)
+        assert all(h.done() for h in handlers)
+        assert reports == ["FAILED"] * 50
+        assert backend.tasks == {}
+        assert not [t["uid"] for t in tasks if "future" in t]
+    finally:
+        loop.set_task_factory(previous_factory)
         await backend.shutdown()
 
 
