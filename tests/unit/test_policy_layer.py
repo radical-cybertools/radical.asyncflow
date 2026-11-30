@@ -88,21 +88,22 @@ async def test_task_cancelled_while_held_leaves_the_policy(parked):
 
 
 async def test_task_cancelled_during_submit_keeps_its_slot(parked):
-    """The backend still runs a task cancelled while the engine awaits its submission,
-    so its slot comes back only when the backend reports it."""
+    """A task cancelled while the engine awaits its submission is cancelled on the
+    backend once submit returns, and its slot comes back when the backend reports
+    it."""
     flow, backend, policy, job = parked
     backend.gate = asyncio.Event()
     a = job("a")
     await until(lambda: policy._inflight)  # dispatched; submit_tasks waits
     assert a.cancel() and a.cancelled()
     b = job("b")
-    backend.gate.set()
-    await until(lambda: backend.parked and policy._waiting)
     await asyncio.sleep(0.02)
-    assert [arg for _, arg in backend.submitted] == ["a"]  # b waits for a's slot
-    backend.finish()  # a ends on the backend
+    assert list(policy._inflight) == [a.uid]  # b waits for a's slot
+    backend.gate.set()
     await run_all(backend, [b])
+    assert [arg for _, arg in backend.submitted] == ["a", "b"]
     assert backend.max_inflight == 1
+    assert policy.released[0] == (a.uid, "CANCELLED", None)
     assert [uid for uid, _, _ in policy.released] == [a.uid, b.uid]
 
 
