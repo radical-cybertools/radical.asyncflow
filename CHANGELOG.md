@@ -51,6 +51,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A block cancelled before it starts stays unstarted** — a block in a batch with
+  tasks, cancelled while the backend took those tasks, or cancelled by another block
+  of its batch, still ran its body: to its first `await`, or past it under an eager
+  task factory, because the future's done callback cancels the block's `asyncio.Task`
+  only after that task's first step. A task that the body called without awaiting it
+  could then reach the backend and never be cancelled, so real work ran for a block
+  reported `CANCELLED`. The block now checks its future before it calls the body.
+  What depends on the block is released as before.
+- **Cancelling a task while it is being submitted reaches its backend** — a task
+  enters `running` only when `submit` returns, so a `cancel()` before that cancelled
+  the future alone: `cancel_task` was never called and the task ran on. With several
+  backends `submit` always suspends, so any run routing tasks with `backend=` could
+  hit this. The future is still cancelled at once, and its backend is now told when
+  `submit` returns, unless it has reported the task finished by then.
 - **A cancelled executable task stops its process** — cancelling an executable task on
   `LocalExecutionBackend` reported `CANCELLED` while its command ran on to the end,
   with whatever it was using. The backend now sends SIGTERM to the command and the
