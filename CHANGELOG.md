@@ -14,6 +14,94 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   backend was cancelled. The tasks of that batch now fail with the backend's error,
   their dependents fail with `DependencyFailureError`, and the engine and the other
   backends keep running.
+- **A block cancelled before it starts stays unstarted** — a block in a batch with
+  tasks, cancelled while the backend took those tasks, or cancelled by another block
+  of its batch, still ran its body: to its first `await`, or past it under an eager
+  task factory, because the future's done callback cancels the block's `asyncio.Task`
+  only after that task's first step. A task that the body called without awaiting it
+  could then reach the backend and never be cancelled, so real work ran for a block
+  reported `CANCELLED`. The block now checks its future before it calls the body.
+  What depends on the block is released as before.
+- **Cancelling a task while it is being submitted reaches its backend** — a task
+  enters `running` only when `submit` returns, so a `cancel()` before that cancelled
+  the future alone: `cancel_task` was never called and the task ran on. With several
+  backends `submit` always suspends, so any run routing tasks with `backend=` could
+  hit this. The future is still cancelled at once, and its backend is now told when
+  `submit` returns, unless it has reported the task finished by then.
+
+### Changed
+
+- **`shutdown()` runs once, and every call joins it** — the engine's shutdown is now
+  one stored task. A second `shutdown()` call during a shutdown waits for it and
+  returns when it has finished, instead of running the whole sequence again (which
+  shut the backends down a second time). A signal or an engine error during a shutdown
+  does not start a second one. A call after the shutdown has finished returns at once.
+  Cancelling a caller, or wrapping it in `asyncio.timeout()`, stops only that caller's
+  wait; the shutdown itself continues, so it is never left half-done. If the shutdown
+  fails or is cancelled, every caller waiting for it gets that outcome, it is logged at
+  ERROR, and the next call starts it again. A retry after a failure calls every
+  backend's `shutdown()` again. `shutdown()` must run on the engine's event loop; a call from
+  another loop raises `RuntimeError` instead of breaking the engine.
+- **Breaking:** the first call's `skip_execution_backend` decides. After
+  `shutdown(skip_execution_backend=True)`, a later `shutdown()` no longer shuts the
+  backends down; it is logged and ignored. Shut a kept backend down with its own
+  `shutdown()`.
+
+### Added
+
+- **`WorkflowEngine.is_shutting_down`** — True once `shutdown()` has been called (by
+  the caller, a signal or an engine error), and still True after it has finished.
+- **`WorkflowEngine.telemetry`** — the `TelemetryManager` from the latest
+  `start_telemetry()` call, or `None`. It is the manager the engine emits its events
+  into.
+
+### Removed
+
+- **RADICAL-Pilot references** — RHAPSODY no longer ships `RadicalExecutionBackend`, so
+  every RADICAL-Pilot reference is removed from the README, docs and tutorial.
+  `examples/07-radical_execution_backend.py` is replaced by
+  `examples/07-dragon_executable_dependencies.py`, which runs the same executable-task
+  DAG on `DragonExecutionBackend`, and the HPC examples in the docs now use
+  `DragonExecutionBackend`. The backend data-linking hooks are unchanged.
+
+- **radical.utils leftovers** — the `WorkflowEngine` docstring no longer lists the
+  nonexistent `log` (`ru.Logger`) and `prof` (`ru.Profiler`) attributes, and
+  `docs/best_practice.md` replaces the unused `RADICAL_LOG_LVL` variable with
+  `init_default_logger(logging.DEBUG)`.
+
+### Fixed
+
+- **Dragon examples run on current RHAPSODY** — `examples/06-dragon_execution_backend.py`
+  imported `DragonExecutionBackendV3`, which RHAPSODY removed in 0.5.0, so it failed at
+  import; it now uses `DragonExecutionBackend`. Its function tasks with a process template
+  printed their exit codes as hostnames; the example now labels them as exit codes. Its
+  multi-process jobs set `"pmi": "none"`, as they are not MPI. Example 07's commands run
+  through `bash -c`, so `date` runs. The docs now say that, on Dragon, a function task
+  with a process template resolves to exit codes, not its return value, and the Dragon
+  install command is `pip install "rhapsody-py[dragon]"`.
+
+## [0.7.0] 2026-11-10
+
+### Fixed
+
+- **A cancelled executable task stops its process** — cancelling an executable task on
+  `LocalExecutionBackend` reported `CANCELLED` while its command ran on to the end,
+  with whatever it was using. The backend now sends SIGTERM to the command and the
+  processes it started, and SIGKILL to what is left after `term_grace` seconds (5 by
+  default), and reports `CANCELED` once they have stopped, so a future can take up to
+  that long to end. Each command runs in its own session, because killing a shell alone
+  leaves its children running: a signal sent to the process group of the workflow, such
+  as Ctrl-C in a terminal, no longer reaches commands directly. `shutdown()` and
+  `asyncio.run()` stop them instead. `shutdown()` now waits for the commands, and a
+  repeated `cancel_task()` no longer reports the task twice.
+- **Cancelling a running task cancels it on its own backend** (#118) — with several
+  backends, `cancel()` on a running task sent the cancel to the default backend, so a
+  task routed elsewhere with `backend=` kept running and its future resolved only when
+  that backend reported it. The cancel now goes to the backend the task was submitted
+  to, and is sent once: cancelling a block reaches a running member through both the
+  block's cascade and the future its body awaits, which sent the member's cancel
+  twice. A cancel the backend refuses, fails on, or that cannot be sent (no running
+  event loop) can be retried.
 - **A component's uid is set when the call returns** — calling a task or block
   returned its future before the engine assigned the component's uid, so `future.id`
   did not exist until the next event-loop step. A caller that read it right after the
