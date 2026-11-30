@@ -41,6 +41,7 @@ RECORDS = (
     "_pending_registrations",
     "_held",
     "_dispatched",
+    "_pending_cancels",
 )
 
 

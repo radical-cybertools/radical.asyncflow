@@ -6,6 +6,81 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Backend callbacks from other threads** — a backend that reports task
+  states from its own thread, as the monitor thread of rhapsody's Dragon
+  backend does for Dragon-side cancellations, ran the engine's own completion
+  handlers on that thread, racing the run loop. They now run on the loop
+  thread.
+- **Services that become ready on another thread** — a `service_callback`
+  that resolves the service future from its own thread, as the RADICAL-Pilot
+  backend's does, set an asyncio future outside its event loop. It now moves
+  onto the loop thread, and the service's dependents start at once.
+- **Cancelling a task that waits for its dependencies** — its dependents
+  stayed pending until the cancelled task's own dependencies finished, or
+  forever if they never did. They are now cancelled at once.
+- **A block cancelled before it starts stays unstarted** — a block in a batch with
+  tasks, cancelled while the backend took those tasks, or cancelled by another block
+  of its batch, still ran its body: to its first `await`, or past it under an eager
+  task factory, because the future's done callback cancels the block's `asyncio.Task`
+  only after that task's first step. A task that the body called without awaiting it
+  could then reach the backend and never be cancelled, so real work ran for a block
+  reported `CANCELLED`. The block now checks its future before it calls the body.
+  What depends on the block is released as before.
+- **Cancelling a task while it is being submitted reaches its backend** — a task
+  enters `running` only when `submit` returns, so a `cancel()` before that cancelled
+  the future alone: `cancel_task` was never called and the task ran on. With several
+  backends `submit` always suspends, so any run routing tasks with `backend=` could
+  hit this. The future is still cancelled at once, and its backend is now told when
+  `submit` returns, unless it has reported the task finished by then.
+
+### Changed
+
+- **Run loop** — a component that resolves releases its dependents at once,
+  and the run loop sleeps until a component is ready. Before, the loop found
+  finished components by scanning the running ones on each pass, up to 1 s
+  apart while nothing was ready, so a dependent could start up to 1 s late,
+  and an engine waiting on running tasks woke every second. A task future
+  that user code resolves (`set_result` on the future) releases its
+  dependents when the backend reports the task.
+- **Code that touches asyncio from other threads** without
+  `call_soon_threadsafe` (for example `set_result` on a future, or
+  `Event.set()`) was never safe, and the periodic wake-up hid it. Now it can
+  hang the workflow. Run with `PYTHONASYNCIODEBUG=1` to find it: asyncio then
+  raises "Non-thread-safe operation invoked on an event loop other than the
+  current one" at the offending call.
+- **Per-task overhead** — runtime type checks on the per-task path
+  (`task_callbacks`) run only in debug mode (`RADICAL_ASYNCFLOW_DEBUG` or
+  `RADICAL_DEBUG`, see *Logging & Debugging* in the best-practice guide);
+  per-task log messages format lazily; telemetry event arguments are built
+  only when telemetry is enabled; a decorated call creates its component
+  directly instead of building a wrapper per call.
+- **Log levels** — per-task messages (`<uid> is in <state> state`,
+  `Submitting <n> tasks/blocks`) are logged at DEBUG instead of INFO. A failed
+  component is logged at WARNING (`<uid> failed`) and a cancelled one at INFO
+  (`<uid> canceled`), also when the failure or cancellation does not come from
+  the backend (failed dependencies, shutdown).
+- **`init_default_logger`** sets the logger level to the lowest level of its
+  handlers instead of `NOTSET`, so records no handler would emit are dropped
+  before they are built. Configuring the root logger, records of other
+  libraries below that level are dropped too.
+- **`shutdown()` runs once, and every call joins it** — the engine's shutdown is now
+  one stored task. A second `shutdown()` call during a shutdown waits for it and
+  returns when it has finished, instead of running the whole sequence again (which
+  shut the backends down a second time). A signal or an engine error during a shutdown
+  does not start a second one. A call after the shutdown has finished returns at once.
+  Cancelling a caller, or wrapping it in `asyncio.timeout()`, stops only that caller's
+  wait; the shutdown itself continues, so it is never left half-done. If the shutdown
+  fails or is cancelled, every caller waiting for it gets that outcome, it is logged at
+  ERROR, and the next call starts it again. A retry after a failure calls every
+  backend's `shutdown()` again. `shutdown()` must run on the engine's event loop; a call from
+  another loop raises `RuntimeError` instead of breaking the engine.
+- **Breaking:** the first call's `skip_execution_backend` decides. After
+  `shutdown(skip_execution_backend=True)`, a later `shutdown()` no longer shuts the
+  backends down; it is logged and ignored. Shut a kept backend down with its own
+  `shutdown()`.
+
 ### Added
 
 - **Ready-queue policies** — `WorkflowEngine.create(policy=...)` takes a policy
@@ -39,57 +114,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `memory_peak_rank_max_bytes`, `memory_growth_bytes`, `gpu_memory_peak_bytes`,
   `cpu_seconds`, `cpu_loadavg`, `exec_start`, `exec_end`, `exec_host`/`exec_hosts`,
   `ranks`, `killed_signal`, `timed_out` and `resource_usage_scope`.
+- **`WorkflowEngine.is_shutting_down`** — True once `shutdown()` has been called (by
+  the caller, a signal or an engine error), and still True after it has finished.
+- **`WorkflowEngine.telemetry`** — the `TelemetryManager` from the latest
+  `start_telemetry()` call, or `None`. It is the manager the engine emits its events
+  into.
 
-### Changed
+### Removed
 
-- **Per-task overhead** — runtime type checks on the per-task path
-  (`task_callbacks`) run only in debug mode (`RADICAL_ASYNCFLOW_DEBUG` or
-  `RADICAL_DEBUG`, see *Logging & Debugging* in the best-practice guide);
-  per-task log messages format lazily; telemetry event arguments are built
-  only when telemetry is enabled; a decorated call creates its component
-  directly instead of building a wrapper per call.
-- **Log levels** — per-task messages (`<uid> is in <state> state`,
-  `Submitting <n> tasks/blocks`) are logged at DEBUG instead of INFO. A failed
-  component is logged at WARNING (`<uid> failed`) and a cancelled one at INFO
-  (`<uid> canceled`), also when the failure or cancellation does not come from
-  the backend (failed dependencies, shutdown).
-- **`init_default_logger`** sets the logger level to the lowest level of its
-  handlers instead of `NOTSET`, so records no handler would emit are dropped
-  before they are built. Configuring the root logger, records of other
-  libraries below that level are dropped too.
-- **Run loop** — a component that resolves releases its dependents at once,
-  and the run loop sleeps until a component is ready. Before, the loop found
-  finished components by scanning the running ones on each pass, up to 1 s
-  apart while nothing was ready, so a dependent could start up to 1 s late,
-  and an engine waiting on running tasks woke every second. A task future
-  that user code resolves (`set_result` on the future) releases its
-  dependents when the backend reports the task.
-- **Code that touches asyncio from other threads** without
-  `call_soon_threadsafe` (for example `set_result` on a future, or
-  `Event.set()`) was never safe, and the periodic wake-up hid it. Now it can
-  hang the workflow. Run with `PYTHONASYNCIODEBUG=1` to find it: asyncio then
-  raises "Non-thread-safe operation invoked on an event loop other than the
-  current one" at the offending call.
+- **RADICAL-Pilot references** — RHAPSODY no longer ships `RadicalExecutionBackend`, so
+  every RADICAL-Pilot reference is removed from the README, docs and tutorial.
+  `examples/07-radical_execution_backend.py` is replaced by
+  `examples/07-dragon_executable_dependencies.py`, which runs the same executable-task
+  DAG on `DragonExecutionBackend`, and the HPC examples in the docs now use
+  `DragonExecutionBackend`. The backend data-linking hooks are unchanged.
+
+- **radical.utils leftovers** — the `WorkflowEngine` docstring no longer lists the
+  nonexistent `log` (`ru.Logger`) and `prof` (`ru.Profiler`) attributes, and
+  `docs/best_practice.md` replaces the unused `RADICAL_LOG_LVL` variable with
+  `init_default_logger(logging.DEBUG)`.
 
 ### Fixed
 
-- **Backend callbacks from other threads** — a backend that reports task
-  states from its own thread, as the monitor thread of rhapsody's Dragon
-  backend does for Dragon-side cancellations, ran the engine's own completion
-  handlers on that thread, racing the run loop. They now run on the loop
-  thread.
-- **Services that become ready on another thread** — a `service_callback`
-  that resolves the service future from its own thread, as the RADICAL-Pilot
-  backend's does, set an asyncio future outside its event loop. It now moves
-  onto the loop thread, and the service's dependents start at once.
-- **Cancelling a task that waits for its dependencies** — its dependents
-  stayed pending until the cancelled task's own dependencies finished, or
-  forever if they never did. They are now cancelled at once.
+- **Dragon examples run on current RHAPSODY** — `examples/06-dragon_execution_backend.py`
+  imported `DragonExecutionBackendV3`, which RHAPSODY removed in 0.5.0, so it failed at
+  import; it now uses `DragonExecutionBackend`. Its function tasks with a process template
+  printed their exit codes as hostnames; the example now labels them as exit codes. Its
+  multi-process jobs set `"pmi": "none"`, as they are not MPI. Example 07's commands run
+  through `bash -c`, so `date` runs. The docs now say that, on Dragon, a function task
+  with a process template resolves to exit codes, not its return value, and the Dragon
+  install command is `pip install "rhapsody-py[dragon]"`.
 
 ## [0.7.0] 2026-11-10
 
 ### Fixed
 
+- **A cancelled executable task stops its process** — cancelling an executable task on
+  `LocalExecutionBackend` reported `CANCELLED` while its command ran on to the end,
+  with whatever it was using. The backend now sends SIGTERM to the command and the
+  processes it started, and SIGKILL to what is left after `term_grace` seconds (5 by
+  default), and reports `CANCELED` once they have stopped, so a future can take up to
+  that long to end. Each command runs in its own session, because killing a shell alone
+  leaves its children running: a signal sent to the process group of the workflow, such
+  as Ctrl-C in a terminal, no longer reaches commands directly. `shutdown()` and
+  `asyncio.run()` stop them instead. `shutdown()` now waits for the commands, and a
+  repeated `cancel_task()` no longer reports the task twice.
 - **Cancelling a running task cancels it on its own backend** (#118) — with several
   backends, `cancel()` on a running task sent the cancel to the default backend, so a
   task routed elsewhere with `backend=` kept running and its future resolved only when
