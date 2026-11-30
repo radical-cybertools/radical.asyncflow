@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A backend that refuses a submit fails only its own tasks** — when a backend's
+  `submit_tasks` raised (for example, a remote endpoint that is gone), the error
+  escaped into the run loop, which shut the whole engine down: every task on every
+  backend was cancelled. The tasks of that batch now fail with the backend's error,
+  their dependents fail with `DependencyFailureError`, and the engine and the other
+  backends keep running.
 - **A block cancelled before it starts stays unstarted** — a block in a batch with
   tasks, cancelled while the backend took those tasks, or cancelled by another block
   of its batch, still ran its body: to its first `await`, or past it under an eager
