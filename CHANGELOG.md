@@ -7,50 +7,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 
-## [0.8.0] 2026-11-28
-
-### Changed
-
-- **`shutdown()` runs once, and every call joins it** — the engine's shutdown is now
-  one stored task. A second `shutdown()` call during a shutdown waits for it and
-  returns when it has finished, instead of running the whole sequence again (which
-  shut the backends down a second time). A signal or an engine error during a shutdown
-  does not start a second one. A call after the shutdown has finished returns at once.
-  Cancelling a caller, or wrapping it in `asyncio.timeout()`, stops only that caller's
-  wait; the shutdown itself continues, so it is never left half-done. If the shutdown
-  fails or is cancelled, every caller waiting for it gets that outcome, it is logged at
-  ERROR, and the next call starts it again. A retry after a failure calls every
-  backend's `shutdown()` again. `shutdown()` must run on the engine's event loop; a call from
-  another loop raises `RuntimeError` instead of breaking the engine.
-- **Breaking:** the first call's `skip_execution_backend` decides. After
-  `shutdown(skip_execution_backend=True)`, a later `shutdown()` no longer shuts the
-  backends down; it is logged and ignored. Shut a kept backend down with its own
-  `shutdown()`.
-
-### Added
-
-- **`WorkflowEngine.is_shutting_down`** — True once `shutdown()` has been called (by
-  the caller, a signal or an engine error), and still True after it has finished.
-- **`WorkflowEngine.telemetry`** — the `TelemetryManager` from the latest
-  `start_telemetry()` call, or `None`. It is the manager the engine emits its events
-  into.
-
-### Removed
-
-- **RADICAL-Pilot references** — RHAPSODY no longer ships `RadicalExecutionBackend`, so
-  every RADICAL-Pilot reference is removed from the README, docs and tutorial.
-  `examples/07-radical_execution_backend.py` is replaced by
-  `examples/07-dragon_executable_dependencies.py`, which runs the same executable-task
-  DAG on `DragonExecutionBackend`, and the HPC examples in the docs now use
-  `DragonExecutionBackend`. The backend data-linking hooks are unchanged.
-
-- **radical.utils leftovers** — the `WorkflowEngine` docstring no longer lists the
-  nonexistent `log` (`ru.Logger`) and `prof` (`ru.Profiler`) attributes, and
-  `docs/best_practice.md` replaces the unused `RADICAL_LOG_LVL` variable with
-  `init_default_logger(logging.DEBUG)`.
+## [0.8.0] 2026-11-30
 
 ### Fixed
 
+- **The body of a cancelled block stops when a member cannot be cancelled** — a backend
+  can refuse to cancel a running task, or fail to. When it did for a task that a
+  cancelled block's body was awaiting, the block was `CANCELLED` but its body carried
+  on past the `await` once the task ended, or got the task's own exception. The body
+  now gets `asyncio.CancelledError` at that `await` when the task ends, however it
+  ends. This also holds for a task from outside the block, and when the body awaits
+  the task through `wait_for`, `gather` or another task. A plain asyncio task on the
+  way is then cancelled for everyone awaiting it, as an accepted cancel would do. Code
+  the body runs in a `TaskGroup` child, or on Python 3.11 in a coroutine passed to
+  `wait_for`, is still cancelled the plain asyncio way: it carries on once the task
+  ends, and can start new tasks under the cancelled block. The task keeps running and
+  its future reports how it really ended. A refusal is now logged as a warning, and
+  `cancel()` on the task retries it; the engine does not retry on its own. A refusal
+  or a failure for a task that has just ended is not a warning. What `cancel()`
+  returns to its callers is unchanged.
 - **A block cancelled before it starts stays unstarted** — a block in a batch with
   tasks, cancelled while the backend took those tasks, or cancelled by another block
   of its batch, still ran its body: to its first `await`, or past it under an eager
@@ -83,6 +58,59 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   through `bash -c`, so `date` runs. The docs now say that, on Dragon, a function task
   with a process template resolves to exit codes, not its return value, and the Dragon
   install command is `pip install "rhapsody-py[dragon]"`.
+
+### Changed
+
+- **The run loop handles each completion once** — it found finished components by
+  checking the future of every running one on every pass, about a hundred passes a second
+  while anything happens. With tens of thousands of tasks in flight that check was most
+  of the loop's time, and a run's time grew with the square of its tasks. Now the engine
+  records each component's end where it ends it (its success, failure and cancellation
+  handlers, also when they find the future already set, and a block's done callback),
+  and a pass handles only those, in the order they ended; a check of every running
+  future stays as a safety net, spaced so that it costs about 1% of the loop at most. A
+  completion now wakes an idle loop, which released the dependents at its next
+  one-second timeout; a busy loop still handles it at its next pass, up to 10 ms later,
+  as before. A backend that reports from its own thread wakes the loop through
+  `call_soon_threadsafe`. The loop also prepares ready components for 20 ms at most,
+  also when they fail or are cancelled because of a dependency, before it submits them
+  and lets other coroutines run, instead of handling a whole generation in one go.
+- **`shutdown()` runs once, and every call joins it** — the engine's shutdown is now
+  one stored task. A second `shutdown()` call during a shutdown waits for it and
+  returns when it has finished, instead of running the whole sequence again (which
+  shut the backends down a second time). A signal or an engine error during a shutdown
+  does not start a second one. A call after the shutdown has finished returns at once.
+  Cancelling a caller, or wrapping it in `asyncio.timeout()`, stops only that caller's
+  wait; the shutdown itself continues, so it is never left half-done. If the shutdown
+  fails or is cancelled, every caller waiting for it gets that outcome, it is logged at
+  ERROR, and the next call starts it again. A retry after a failure calls every
+  backend's `shutdown()` again. `shutdown()` must run on the engine's event loop; a call from
+  another loop raises `RuntimeError` instead of breaking the engine.
+- **Breaking:** the first call's `skip_execution_backend` decides. After
+  `shutdown(skip_execution_backend=True)`, a later `shutdown()` no longer shuts the
+  backends down; it is logged and ignored. Shut a kept backend down with its own
+  `shutdown()`.
+
+### Added
+
+- **`WorkflowEngine.is_shutting_down`** — True once `shutdown()` has been called (by
+  the caller, a signal or an engine error), and still True after it has finished.
+- **`WorkflowEngine.telemetry`** — the `TelemetryManager` from the latest
+  `start_telemetry()` call, or `None`. It is the manager the engine emits its events
+  into.
+
+### Removed
+
+- **RADICAL-Pilot references** — RHAPSODY no longer ships `RadicalExecutionBackend`, so
+  every RADICAL-Pilot reference is removed from the README, docs and tutorial.
+  `examples/07-radical_execution_backend.py` is replaced by
+  `examples/07-dragon_executable_dependencies.py`, which runs the same executable-task
+  DAG on `DragonExecutionBackend`, and the HPC examples in the docs now use
+  `DragonExecutionBackend`. The backend data-linking hooks are unchanged.
+- **radical.utils leftovers** — the `WorkflowEngine` docstring no longer lists the
+  nonexistent `log` (`ru.Logger`) and `prof` (`ru.Profiler`) attributes, and
+  `docs/best_practice.md` replaces the unused `RADICAL_LOG_LVL` variable with
+  `init_default_logger(logging.DEBUG)`.
 
 ## [0.7.0] 2026-11-10
 
