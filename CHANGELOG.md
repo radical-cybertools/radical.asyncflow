@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **An example of an agentic application** — `examples/08-agentic_application.py`
+  builds a tool-calling agent with AsyncFlow. Each model call runs as a task on an
+  `ai` backend and each tool call as a task on a `compute` backend; the tool calls of
+  one reply run concurrently, and a failed call goes back to the model as its result.
+  Two agents run side by side as blocks, and a last task depends on both. A scripted
+  model stands in for an LLM, so the example runs offline and gives the same answers
+  each time. CI now runs it, and examples 01 to 04, as a smoke test.
 
 ## [0.8.0] 2026-11-30
 
