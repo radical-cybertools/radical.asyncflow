@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A block cancelled before it starts stays unstarted** — a block in a batch with
+  tasks, cancelled while the backend took those tasks, or cancelled by another block
+  of its batch, still ran its body: to its first `await`, or past it under an eager
+  task factory, because the future's done callback cancels the block's `asyncio.Task`
+  only after that task's first step. A task that the body called without awaiting it
+  could then reach the backend and never be cancelled, so real work ran for a block
+  reported `CANCELLED`. The block now checks its future before it calls the body.
+  What depends on the block is released as before.
 - **Cancelling a task while it is being submitted reaches its backend** — a task
   enters `running` only when `submit` returns, so a `cancel()` before that cancelled
   the future alone: `cancel_task` was never called and the task ran on. With several
@@ -40,6 +48,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`WorkflowEngine.telemetry`** — the `TelemetryManager` from the latest
   `start_telemetry()` call, or `None`. It is the manager the engine emits its events
   into.
+
+### Removed
+
+- **RADICAL-Pilot references** — RHAPSODY no longer ships `RadicalExecutionBackend`, so
+  every RADICAL-Pilot reference is removed from the README, docs and tutorial.
+  `examples/07-radical_execution_backend.py` is replaced by
+  `examples/07-dragon_executable_dependencies.py`, which runs the same executable-task
+  DAG on `DragonExecutionBackend`, and the HPC examples in the docs now use
+  `DragonExecutionBackend`. The backend data-linking hooks are unchanged.
+
+- **radical.utils leftovers** — the `WorkflowEngine` docstring no longer lists the
+  nonexistent `log` (`ru.Logger`) and `prof` (`ru.Profiler`) attributes, and
+  `docs/best_practice.md` replaces the unused `RADICAL_LOG_LVL` variable with
+  `init_default_logger(logging.DEBUG)`.
+
+### Fixed
+
+- **Dragon examples run on current RHAPSODY** — `examples/06-dragon_execution_backend.py`
+  imported `DragonExecutionBackendV3`, which RHAPSODY removed in 0.5.0, so it failed at
+  import; it now uses `DragonExecutionBackend`. Its function tasks with a process template
+  printed their exit codes as hostnames; the example now labels them as exit codes. Its
+  multi-process jobs set `"pmi": "none"`, as they are not MPI. Example 07's commands run
+  through `bash -c`, so `date` runs. The docs now say that, on Dragon, a function task
+  with a process template resolves to exit codes, not its return value, and the Dragon
+  install command is `pip install "rhapsody-py[dragon]"`.
 
 ## [0.7.0] 2026-11-10
 
