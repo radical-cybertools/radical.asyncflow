@@ -54,6 +54,8 @@ async def test_future_state_transitions_to_done():
 @pytest.mark.asyncio
 async def test_future_state_transitions_to_running():
     """task_callbacks(RUNNING) must set state == 'RUNNING' on the future."""
+    # a backend that never completes: a finished task is released (and
+    # ignores later state reports)
     engine = await WorkflowEngine.create(backend=_HoldingBackend())
 
     @engine.function_task
@@ -78,7 +80,9 @@ async def test_future_state_transitions_to_running():
 @pytest.mark.asyncio
 async def test_late_running_report_keeps_the_final_state():
     """A RUNNING report for a finished task leaves its state alone."""
-    engine = await _make_engine()
+    # hold the task, so its description is at hand after it finishes and the
+    # engine releases it
+    engine = await WorkflowEngine.create(backend=_HoldingBackend())
 
     @engine.function_task
     async def some_task():
@@ -86,9 +90,13 @@ async def test_late_running_report_keeps_the_final_state():
 
     fut = some_task()
     await asyncio.sleep(0.05)
+    desc = engine.components[fut.uid]["description"]
+
+    engine.task_callbacks({**desc, "return_value": "ok"}, "DONE")
+    await asyncio.sleep(0.05)
     assert fut.state == "DONE"
 
-    engine.task_callbacks(engine.components[fut.uid]["description"], "RUNNING")
+    engine.task_callbacks(desc, "RUNNING")
 
     assert fut.state == "DONE"
 
