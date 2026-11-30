@@ -89,8 +89,7 @@ async def test_task_cancelled_while_held_leaves_the_policy(parked):
 
 async def test_task_cancelled_during_submit_keeps_its_slot(parked):
     """A task cancelled while the engine awaits its submission is cancelled on the
-    backend once submit returns, and its slot comes back when the backend reports
-    it."""
+    backend once submit returns, and its slot comes back when the backend reports it."""
     flow, backend, policy, job = parked
     backend.gate = asyncio.Event()
     a = job("a")
