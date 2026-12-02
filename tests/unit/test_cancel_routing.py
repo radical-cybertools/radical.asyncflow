@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 import pytest
 
 from radical.asyncflow import NoopExecutionBackend, WorkflowEngine
-from radical.asyncflow.workflow_manager import _BLOCK_CANCELLED
+from radical.asyncflow.future import _BLOCK_CANCELLED
 
 
 class ParkingBackend(NoopExecutionBackend):

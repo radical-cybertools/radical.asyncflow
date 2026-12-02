@@ -8,8 +8,19 @@ from radical.asyncflow import (
     LocalExecutionBackend,
     NoopExecutionBackend,
     WorkflowEngine,
+    future,
+    workflow_manager,
 )
-from radical.asyncflow.workflow_manager import _ComponentFuture
+from radical.asyncflow.future import _ComponentFuture
+
+
+def test_the_future_keeps_what_it_had_in_workflow_manager():
+    # The future moved from workflow_manager to its own module. The old import path
+    # still works, the engine and the future share the cancel message they compare by
+    # identity, and the future logs under the logger name it always had.
+    assert workflow_manager._ComponentFuture is future._ComponentFuture
+    assert workflow_manager._BLOCK_CANCELLED is future._BLOCK_CANCELLED
+    assert future.logger is workflow_manager.logger
 
 
 async def _make_engine():

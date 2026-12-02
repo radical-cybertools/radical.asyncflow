@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The future of a task or block has its own module** — `_ComponentFuture`, the private
+  future that a task or block returns when it is called, moves from `workflow_manager.py`
+  to `radical.asyncflow.future`, with `_BLOCK_CANCELLED`, the cancel message it compares
+  by identity. Nothing else changes: `workflow_manager` still imports both, and the
+  future's log lines keep the `radical.asyncflow.workflow_manager` logger.
 
 ## [0.8.0] 2026-11-30
 
