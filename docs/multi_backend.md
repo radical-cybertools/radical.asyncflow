@@ -163,6 +163,8 @@ asyncio.run(main())
 
 The full runnable script is available at [`examples/04-concurrent_backends.py`](https://github.com/radical-cybertools/radical.asyncflow/blob/main/examples/04-concurrent_backends.py).
 
+For a tool-calling agent, whose model calls and tool calls run as function tasks on two backends, see [`examples/08-agentic_application.py`](https://github.com/radical-cybertools/radical.asyncflow/blob/main/examples/08-agentic_application.py). A tool-calling model takes the whole chat and the tool schemas, not one prompt string, so its calls are function tasks rather than `prompt_task`s.
+
 ---
 
 ## Performance Design

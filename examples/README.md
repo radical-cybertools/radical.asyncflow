@@ -12,6 +12,9 @@ These examples use `LocalExecutionBackend` from `radical.asyncflow` and run loca
 | [02-blocks.py](02-blocks.py) | Composite workflows using `@flow.block` — groups tasks into blocks with inter-block dependencies. |
 | [03-nested_blocks.py](03-nested_blocks.py) | Nested blocks of blocks — demonstrates hierarchical workflow composition with multiple nesting levels. |
 | [04-concurrent_backends.py](04-concurrent_backends.py) | Concurrent backends — registers a `LocalExecutionBackend` and a simulated AI backend on the same engine, routing `function_task` and `prompt_task` to each via the `backend=` decorator parameter. |
+| [08-agentic_application.py](08-agentic_application.py) | A simple agentic application — a tool-calling agent whose model calls run as tasks on an `ai` backend and whose tool calls run as tasks on a `compute` backend. The tool calls of one reply run concurrently, a failed or invalid call goes back to the model, and two agents run as blocks that a `report` task depends on. A scripted model stands in for an LLM, so it runs offline. |
+
+For a full agent framework, see [Flowgentic](https://github.com/stride-research/flowgentic): it runs agents written with its own loop or with LangGraph, many per process, and runs their tools as AsyncFlow or RHAPSODY tasks.
 
 ### Running
 
@@ -20,6 +23,7 @@ python examples/01-workflows.py
 python examples/02-blocks.py
 python examples/03-nested_blocks.py
 python examples/04-concurrent_backends.py
+python examples/08-agentic_application.py
 ```
 
 ## HPC Execution (requires RHAPSODY)
