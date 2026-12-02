@@ -17,7 +17,7 @@ import time
 import pytest
 
 from radical.asyncflow import NoopExecutionBackend, WorkflowEngine
-from radical.asyncflow.workflow_manager import _ComponentFuture
+from radical.asyncflow.future import _ComponentFuture
 
 
 def _sweep_off(self):
