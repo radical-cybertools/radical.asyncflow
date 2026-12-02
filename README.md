@@ -97,7 +97,7 @@ if __name__ == "__main__":
 
 ## What AsyncFlow Can Be Used For
 
-- AI & LLM Workflows - Build complex AI agent systems and orchestrate multiple language model calls with automatic dependency resolution in parallel.
+- AI & LLM Workflows - Build complex AI agent systems and orchestrate multiple language model calls with automatic dependency resolution in parallel. [Example 08](https://github.com/radical-cybertools/radical.asyncflow/blob/main/examples/08-agentic_application.py) builds a simple tool-calling agent.
 - Data Processing Pipelines - Create data science pipelines, and real-time analytics with async task coordination.
 - High-Performance Computing - Execute scientific computing workflows and distributed simulations on HPC clusters with scaling.
 - Cross-Platform Execution - Deploy the same workflows locally for development, or HPC infrastructure without code changes
