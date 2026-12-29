@@ -34,7 +34,7 @@ The decorated function **must return a non-empty string**. AsyncFlow validates t
 
 ## Registering Multiple Backends
 
-Pass a **list of pre-initialized backends** to `WorkflowEngine.create()`. Each backend must have a `.name` attribute set at construction time.
+Pass a **list of pre-initialized backends** to `WorkflowEngine.create()`. Give each backend its own `name=` when you construct it.
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
@@ -52,7 +52,11 @@ flow = await WorkflowEngine.create(backend=[compute_backend, ai_backend])
 **Rules:**
 
 - The **first backend in the list** is the default. Tasks without an explicit `backend=` parameter are sent there.
-- Backend names must be unique.
+- With two or more backends, you must pass `name=` to each one, and the names must differ. `create()` raises `ValueError` otherwise.
+- A backend records this in its `name_is_explicit` attribute. AsyncFlow's backends set it. RHAPSODY backends need a RHAPSODY release that sets it: with an older one, several of them are rejected even when all are named. A custom backend used beside another must set `name_is_explicit = True`.
+- A single backend needs no name.
+- Do not share a backend between live engines.
+- When `create()` rejects the names, it first shuts down every backend you passed in, including the correctly named ones. Construct new backends before you try again.
 - `WorkflowEngine.create(backend=single_backend)` still works exactly as before — passing a single backend is fully backward compatible.
 
 ### The `backend` property

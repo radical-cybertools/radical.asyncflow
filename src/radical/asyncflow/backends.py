@@ -43,15 +43,17 @@ class NoopExecutionBackend:
     supports_implicit_data_linking = False
     supports_explicit_data_linking = False
 
-    def __init__(self, name: str = "default"):
+    def __init__(self, name: str | None = None):
         """Initialize the no-op execution backend.
 
         Sets up dummy task storage, and default callback function.
 
         Args:
             name: Name used to identify this backend in the multi-backend registry.
+                When None or empty, it is "default" and ``name_is_explicit`` is False.
         """
-        self.name = name
+        self.name_is_explicit: bool = bool(name)
+        self.name = name or "default"
         self.tasks = {}
         self._callback_func: Callable = lambda task, state: None  # default no-op
         self._work_dir: str = os.getcwd()
@@ -193,7 +195,7 @@ class LocalExecutionBackend:
     term_grace: float = 5.0
     kill_wait: float = 1.0
 
-    def __init__(self, executor: Executor = None, name: str = "default"):
+    def __init__(self, executor: Executor = None, name: str | None = None):
         if not executor:
             executor = ThreadPoolExecutor()
             logger.info(
@@ -210,7 +212,9 @@ class LocalExecutionBackend:
                 "Install it with: pip install cloudpickle"
             )
 
-        self.name = name
+        # An engine with several backends requires that each one was named
+        self.name_is_explicit: bool = bool(name)
+        self.name = name or "default"
         self.executor = executor
         self.tasks: dict[str, asyncio.Task] = {}
         self._callback_func: Callable = lambda t, s: None
