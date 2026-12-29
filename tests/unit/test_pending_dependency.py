@@ -23,7 +23,7 @@ from radical.asyncflow.errors import DependencyFailureError
 @pytest_asyncio.fixture
 async def flow():
     # Executables and functions run locally; prompts go to the Noop "llm" backend.
-    backend = await LocalExecutionBackend()
+    backend = await LocalExecutionBackend(name="compute")
     flow = await WorkflowEngine.create(
         backend=[backend, NoopExecutionBackend(name="llm")]
     )

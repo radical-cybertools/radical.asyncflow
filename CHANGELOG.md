@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **BEHAVIOUR CHANGE: several backends must each be named** — backends built without
+  `name=` share a default name, so in `create(backend=[...])` the later one silently
+  replaced the earlier one, which got no tasks and was never shut down. With two or
+  more backends, `create()` now shuts them all down and raises `ValueError` if one was
+  not named or two share a name. A backend records that it was named in
+  `name_is_explicit`; one without the attribute is rejected too, so RHAPSODY backends
+  need a RHAPSODY release that sets it, and custom backends must set it. A single
+  backend is unaffected.
+
 
 ## [0.8.0] 2026-11-30
 

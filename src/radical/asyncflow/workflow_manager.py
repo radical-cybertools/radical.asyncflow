@@ -631,6 +631,11 @@ class WorkflowEngine:
         Normalizes backend to a list so WorkflowEngine always works with a
         registry of named backends.  A single backend or ``None`` are both
         accepted for backward compatibility.
+
+        Raises:
+            ValueError: If several backends are given and one was not named by the
+                caller, or two have the same name. Every backend given has been shut
+                down.
         """
         if backend is None:
             if dry_run:
@@ -645,7 +650,91 @@ class WorkflowEngine:
         # Normalize single backend → list
         if not isinstance(backend, list):
             backend = [backend]
+        try:
+            WorkflowEngine._validate_backend_names(backend)
+        except ValueError as error:
+            # Logged first: a backend that hangs in shutdown would hide the reason
+            logger.warning(str(error))
+            # No engine will exist to shut them down
+            await WorkflowEngine._shutdown_rejected_backends(backend)
+            raise
         return backend
+
+    @staticmethod
+    def _validate_backend_names(backends: list) -> None:
+        """Checks that several backends can be told apart by name.
+
+        Tasks are routed by backend name, so backends that share one would replace
+        each other in the registry. Each backend must therefore have been named by the
+        caller, which it records in ``name_is_explicit``. A single backend needs no
+        name.
+
+        Args:
+            backends: The backends the engine is being created with.
+
+        Raises:
+            ValueError: If one of several backends was not named or has no
+                ``name_is_explicit``, or two have the same name. The message lists each
+                of them by its position in ``backends``.
+        """
+        # The same instance listed twice is one backend
+        distinct = {}
+        for position, backend in enumerate(backends):
+            distinct.setdefault(id(backend), (position, backend))
+        if len(distinct) < 2:
+            return
+
+        error_messages = []
+        named = defaultdict(list)
+        for position, backend in distinct.values():
+            explicit = getattr(backend, "name_is_explicit", None)
+            label = f"position {position}, {type(backend).__name__}"
+            if explicit is None:
+                error_messages.append(
+                    f"{label}: does not record whether it was named (no "
+                    "name_is_explicit), upgrade RHAPSODY or set the attribute"
+                )
+            elif not explicit:
+                error_messages.append(f"{label}: no name given, pass name=")
+            else:
+                named[backend.name].append(position)
+
+        error_messages += [
+            f"positions {', '.join(map(str, shared))}: same name {name!r}"
+            for name, shared in named.items()
+            if len(shared) > 1
+        ]
+        if error_messages:
+            raise ValueError(
+                "With several backends each needs its own name. "
+                + "; ".join(error_messages)
+            )
+
+    @staticmethod
+    async def _shutdown_rejected_backends(backends: list) -> None:
+        """Shuts down the backends of an engine that will not be created.
+
+        Each backend is shut down once, all at the same time. A shutdown that fails is
+        logged and not raised, so that it does not replace the reason for the rejection.
+
+        Args:
+            backends: The backends the engine was going to be created with.
+        """
+
+        async def shut_down(backend):
+            await backend.shutdown()
+
+        distinct = list({id(backend): backend for backend in backends}.values())
+        results = await asyncio.gather(
+            *(shut_down(backend) for backend in distinct), return_exceptions=True
+        )
+        for backend, result in zip(distinct, results):
+            if isinstance(result, BaseException):
+                logger.error(
+                    f"Shutdown of backend {backend.name!r} failed; it may still be "
+                    "running",
+                    exc_info=result,
+                )
 
     async def _start_async_components(self):
         """Start internal async components (run and submit tasks)."""
